@@ -2,7 +2,17 @@
 
 All notable changes to review-bot. Versions are git tags; callers pin the moving `v1` tag.
 
-## Unreleased (planned v1.0.0)
+## Unreleased
+
+- sentryscan findings in the prompt. The review job builds sentryscan from a pinned commit
+  (`b8bd228`) and `prepare.sh` runs it over the checkout after `hide:` paths are deleted. Its
+  findings become a labelled prompt section of leads to verify, explain and fix: changed files
+  first, top 20 by severity, others as a short list or a count. Credential findings carry rule,
+  file and line only; snippets and notes are never copied. Any sentryscan failure or timeout
+  becomes a one-line note and the review runs without it. New step outputs
+  `sentryscan_status` and `sentryscan_findings`.
+
+## v1.0.0
 
 - Reusable workflow `.github/workflows/review.yml` (`on: workflow_call`) running
   `anthropics/claude-code-action` pinned to `f431adaf` (v1.0.283) with the workflow's own
