@@ -12,18 +12,28 @@
 #   BOT_DIR            review-bot checkout (default: this script's repo)
 #   WORKSPACE          caller checkout (default: $PWD)
 #   RUNNER_TEMP        scratch dir (default: mktemp)
+#   SENTRYSCAN_CLI     built sentryscan CLI (dist/cli.js); unset = not available
+#   SENTRYSCAN_REF     sentryscan commit it was built from, for the prompt label
+#   SENTRYSCAN_BUILD   outcome of the workflow's build step (for the note)
+#   SENTRYSCAN_TIMEOUT seconds before the scan is abandoned       (default 120)
 #
 # Outputs: skip, skip_reason, changed_lines, file_count, stacks, head_sha,
-#          hidden, prompt (multiline), prompt_file, schema (compact JSON).
+#          hidden, sentryscan_status, sentryscan_findings,
+#          prompt (multiline), prompt_file, schema (compact JSON).
 #
 # Side effect: paths listed under `hide:` in .github/review-bot.yml are deleted
 # from the checkout (after the config is read) so Claude cannot read them.
+# sentryscan runs only after that, so it never sees hidden paths either. Any
+# sentryscan problem (missing, failing, slow, bad output) becomes a one-line
+# note in the prompt; it never fails this script.
 set -euo pipefail
 
 BOT_DIR="${BOT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 WORKSPACE="${WORKSPACE:-$PWD}"
 MAX_CHANGED_LINES="${MAX_CHANGED_LINES:-1500}"
 MAX_INLINE="${MAX_INLINE:-5}"
+SENTRYSCAN_TIMEOUT="${SENTRYSCAN_TIMEOUT:-120}"
+[[ "$SENTRYSCAN_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || SENTRYSCAN_TIMEOUT=120
 : "${REPO:?REPO (owner/name) is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 if [[ -z "${PR_NUMBER:-}" ]]; then
@@ -259,6 +269,183 @@ hide_paths() {
   done
 }
 
+# run_sentryscan: scan the whole checkout with the pinned sentryscan build and
+# write the prompt section to $SS_SECTION. Call it only after hide_paths, so
+# hidden paths are already gone from the tree it scans.
+# Sets SS_STATUS (ok | unavailable | failed | timeout), SS_TOTAL, SS_CHANGED.
+#
+# What reaches the prompt is rebuilt field by field from the report: rule id,
+# severity, file, line and, for non-credential rules, the rule's message. The
+# report's snippet and note are never copied, and credential findings carry
+# no message either, so a matched secret cannot reach the prompt even if the
+# scanner's own redaction regressed. Findings in files the prompt already
+# lists (changed code and docs) are shown in full; elsewhere only code files
+# are named, and findings in documentation or ignored files are just counted.
+SS_SECTION="$WORK/sentryscan.md"
+SS_STATUS=unavailable
+SS_TOTAL=0
+SS_CHANGED=0
+SS_MAX_LISTED=20 # findings in changed files, with message
+SS_MAX_OTHER=10  # findings elsewhere, rule and location only
+run_sentryscan() {
+  local report="$WORK/sentryscan.json" norm="$WORK/sentryscan.norm.json"
+  local log="$WORK/sentryscan.log" rc=0 note="" label build
+  SS_STATUS=unavailable SS_TOTAL=0 SS_CHANGED=0
+  rm -f -- "$report" "$norm" "$SS_SECTION"
+  label="sentryscan"
+  [[ "${SENTRYSCAN_REF:-}" =~ ^[0-9a-f]{7,40}$ ]] && label="sentryscan (pinned at \`$SENTRYSCAN_REF\`)"
+
+  if [[ -z "${SENTRYSCAN_CLI:-}" || ! -f "$SENTRYSCAN_CLI" ]]; then
+    build=${SENTRYSCAN_BUILD:-}
+    build=${build//[^a-z]/}
+    if [[ -n "$build" && "$build" != success ]]; then
+      note="sentryscan did not run: its build step ended with '$build'."
+    else
+      note="sentryscan did not run: it is not installed on this runner."
+    fi
+  else
+    local -a cmd=("$SENTRYSCAN_CLI")
+    [[ -x "$SENTRYSCAN_CLI" ]] || cmd=(node "$SENTRYSCAN_CLI")
+    (cd "$WORKSPACE" &&
+      timeout -k 10 "$SENTRYSCAN_TIMEOUT" "${cmd[@]}" . --format json --fail-on none --output "$report") \
+      >"$log" 2>&1 || rc=$?
+    if ((rc == 124 || rc == 137)); then
+      SS_STATUS=timeout
+      note="sentryscan did not finish within ${SENTRYSCAN_TIMEOUT}s."
+    elif ((rc != 0)); then
+      SS_STATUS=failed
+      note="sentryscan failed (exit $rc)."
+    elif ! jq -e '.findings | type == "array"' "$report" >/dev/null 2>&1; then
+      SS_STATUS=failed
+      note="sentryscan produced no readable report."
+    fi
+    if [[ -n "$note" ]]; then
+      echo "review-bot: sentryscan log (last lines):"
+      tail -n 5 "$log" 2>/dev/null | cut -c1-300 || true
+    fi
+  fi
+
+  if [[ -z "$note" ]]; then
+    # "Changed" means named in the prompt's file lists: reviewable files and docs.
+    printf '%s\n' ${REVIEW_PATHS[@]+"${REVIEW_PATHS[@]}"} ${DOC_PATHS[@]+"${DOC_PATHS[@]}"} |
+      jq -R -s -c 'split("\n") | map(select(length > 0))' >"$WORK/changed.json" 2>/dev/null ||
+      echo '[]' >"$WORK/changed.json"
+    if ! jq --slurpfile changed "$WORK/changed.json" '
+        def rank: {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}[.] // -1;
+        def oneline($n): tostring | gsub("[[:cntrl:]]+"; " ") | gsub("`"; "\u0027") | gsub("^\\s+|\\s+$"; "") | .[:$n];
+        (($changed[0] // []) | map({key: tostring, value: true}) | from_entries) as $ch
+        | [ .findings[] | objects
+            | ((.file // "") | tostring | sub("^(\\./)+"; "")) as $file
+            | select($file != "")
+            | (((.engine // "") == "secret")
+               or ((.ruleId // "") | tostring | test("^secret-|-committed$"))) as $secret
+            | { rule: ((.ruleId // "unknown") | tostring | gsub("[^A-Za-z0-9_.-]"; "") | .[:80]),
+                sev: ((.severity // "") | tostring | if rank >= 0 then . else "info" end),
+                file: ($file | oneline(200)),
+                line: ((.startLine // 0) | if type == "number" then floor else 0 end),
+                secret: $secret,
+                msg: (if $secret then "" else ((.message // "") | oneline(200)) end),
+                changed: ($ch[$file] // false) } ]
+        | sort_by(-(.sev | rank), .file, .line)' "$report" >"$norm" 2>/dev/null; then
+      SS_STATUS=failed
+      note="sentryscan produced a report review-bot could not read."
+    else
+      # Unchanged documentation and ignored files are counted, never named.
+      local f
+      jq -r 'map(select(.changed | not) | .file) | unique[]' "$norm" |
+        while IFS= read -r f; do
+          if matches_any "$f" "${DOC_PATTERNS[@]}" "${DEFAULT_IGNORES[@]}" ${CFG_IGNORE[@]+"${CFG_IGNORE[@]}"}; then
+            printf '%s\n' "$f"
+          fi
+        done >"$WORK/quiet.txt"
+      if ! jq --rawfile q "$WORK/quiet.txt" '
+          ($q | split("\n") | map(select(length > 0)) | map({key: ., value: true}) | from_entries) as $quiet
+          | map(.quiet = ((.changed | not) and ($quiet[.file] // false)))' "$norm" >"$norm.tmp" ||
+        ! mv -f -- "$norm.tmp" "$norm"; then
+        SS_STATUS=failed
+        note="sentryscan produced a report review-bot could not read."
+      fi
+    fi
+  fi
+  # The raw report holds code snippets; nothing downstream needs it.
+  rm -f -- "$report"
+
+  if [[ -n "$note" ]]; then
+    [[ "$SS_STATUS" != unavailable || -n "${SENTRYSCAN_BUILD:-}" ]] &&
+      echo "::warning title=review-bot::$note The review runs without it."
+    echo "review-bot: $note"
+    {
+      echo "# Deterministic findings (sentryscan)"
+      echo
+      echo "_${note} Review without it; do not mention this in your output._"
+    } >"$SS_SECTION"
+    return 0
+  fi
+
+  SS_STATUS=ok
+  SS_TOTAL=$(jq 'length' "$norm")
+  SS_CHANGED=$(jq 'map(select(.changed)) | length' "$norm")
+  local other=$((SS_TOTAL - SS_CHANGED)) js=""
+  case ",$STACKS_CSV," in *,node-express,* | *,nextjs,* | *,react,*) js=1 ;; esac
+  {
+    echo "# Deterministic findings (sentryscan)"
+    echo
+    if ((SS_TOTAL == 0)); then
+      echo "$label ran its rule-based security checks over the whole checked-out tree and reported"
+      echo "nothing. Its rules cover known JS/TS patterns (Next.js, Supabase, Prisma, Node), Supabase"
+      echo "SQL migrations and committed credentials only, so this is not evidence that the change is safe."
+      [[ -z "$js" ]] && echo "For the stacks in this PR ($STACKS_CSV) only its credential checks on config files and its SQL checks apply."
+      return 0
+    fi
+    echo "$label ran rule-based security checks over the whole checked-out tree:"
+    echo "JS/TS AST rules (Next.js, Supabase, Prisma, Node), Supabase/Postgres RLS checks on SQL"
+    echo "migrations, and committed-credential patterns. It reported $SS_TOTAL finding(s), $SS_CHANGED of them"
+    echo "in files this PR changes."
+    echo
+    echo "These are leads to verify, not findings to repeat:"
+    echo
+    echo "- Open each one at its line and decide whether it is real in this code. If it is, report it as"
+    echo "  your own finding (inline only if the line is changed in this diff), with how it can be"
+    echo "  exploited here and a concrete fix. If it is a false positive, leave it out."
+    echo "- Rate each with this rubric's severities; the scanner's severity is its default, not a verdict."
+    echo "- Credential findings show only the rule, file and line. Never quote, reconstruct or guess the"
+    echo "  value; say where it is and that it must be removed and rotated."
+    echo
+    echo "## In files this PR changes"
+    echo
+    if ((SS_CHANGED == 0)); then
+      echo "None."
+    else
+      jq -r --argjson n "$SS_MAX_LISTED" '
+        map(select(.changed))[:$n][]
+        | "- **\(.sev)** `\(.rule)` at `\(.file):\(.line)`: "
+          + (if .secret then "committed credential (value withheld)." else .msg end)' "$norm"
+      ((SS_CHANGED > SS_MAX_LISTED)) &&
+        echo "- ...and $((SS_CHANGED - SS_MAX_LISTED)) more of lower or equal severity, not listed."
+    fi
+    if ((other > 0)); then
+      local named quiet
+      named=$(jq 'map(select((.changed | not) and (.quiet | not))) | length' "$norm")
+      quiet=$((other - named))
+      echo
+      echo "## Elsewhere in the repository (context only)"
+      echo
+      echo "$other finding(s) in files this PR does not change. Raise one only if this change makes it"
+      echo "reachable or worse."
+      echo
+      if ((named > 0)); then
+        jq -r --argjson n "$SS_MAX_OTHER" '
+          map(select((.changed | not) and (.quiet | not)))[:$n][]
+          | "- `\(.rule)` at `\(.file):\(.line)` (\(.sev))"' "$norm"
+        ((named > SS_MAX_OTHER)) && echo "- ...and $((named - SS_MAX_OTHER)) more in code files."
+      fi
+      ((quiet > 0)) && echo "- $quiet in documentation or ignored files, not listed."
+    fi
+  } >"$SS_SECTION"
+  echo "review-bot: sentryscan reported $SS_TOTAL findings ($SS_CHANGED in changed files)"
+  return 0
+}
+
 # ------------------------------------------------------------------- main ---
 
 CONFIG_JSON="$WORK/config.json"
@@ -281,6 +468,7 @@ BASE_REF=$(jq -r '.baseRefName // ""' "$WORK/pr.json")
 
 REVIEW_LINES=()   # markdown bullets for reviewable files
 DOC_LINES=()
+DOC_PATHS=()
 REVIEW_PATHS=()
 IGNORED_COUNT=0
 CHANGED=0
@@ -292,6 +480,7 @@ while IFS=$'\t' read -r path adds dels status; do
     IGNORED_COUNT=$((IGNORED_COUNT + 1))
   elif matches_any "$path" "${DOC_PATTERNS[@]}"; then
     DOC_LINES+=("- \`$path\` (+$adds/-$dels, $status)")
+    DOC_PATHS+=("$path")
   else
     REVIEW_LINES+=("- \`$path\` (+$adds/-$dels, $status)")
     REVIEW_PATHS+=("$path")
@@ -353,6 +542,22 @@ if ((${#CFG_HIDE[@]})); then
   hide_paths "${CFG_HIDE[@]}"
 fi
 out hidden "$HIDDEN_COUNT"
+
+# Deterministic scan, strictly after hiding. Best effort: never fails the job.
+run_sentryscan || {
+  SS_STATUS=failed
+  printf '# Deterministic findings (sentryscan)\n\n_sentryscan could not be run. Review without it; do not mention this in your output._\n' >"$SS_SECTION"
+}
+out sentryscan_status "$SS_STATUS"
+out sentryscan_findings "$SS_TOTAL"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  if [[ "$SS_STATUS" == ok ]]; then
+    echo "**sentryscan**: $SS_TOTAL finding(s), $SS_CHANGED in changed files, added to the prompt." >>"$GITHUB_STEP_SUMMARY"
+  else
+    echo "**sentryscan**: $SS_STATUS; the review ran without it." >>"$GITHUB_STEP_SUMMARY"
+  fi
+  echo >>"$GITHUB_STEP_SUMMARY"
+fi
 
 # Intent documents: root plus each detected stack directory.
 INTENT_DOCS=()
@@ -476,6 +681,10 @@ MAX_LISTED=300
   else
     echo "Nothing yet."
   fi
+  echo
+  echo "---"
+  echo
+  cat "$SS_SECTION" 2>/dev/null || true
   echo
   echo "---"
   echo
