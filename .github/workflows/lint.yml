@@ -43,7 +43,7 @@ jobs:
         run: actionlint -color
 
       - name: shellcheck
-        run: shellcheck --version && shellcheck scripts/*.sh tests/run.sh tests/stubs/gh
+        run: shellcheck --version && shellcheck scripts/*.sh tests/run.sh tests/stubs/gh tests/stubs/sentryscan
 
   test:
     name: script tests
