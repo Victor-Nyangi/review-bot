@@ -1,8 +1,9 @@
 # Reusable review workflow. Callers: see examples/caller.yml.
 #
 # Flow: check credentials -> checkout the PR head -> fetch this repo's scripts
-# and prompts at `bot_ref` -> prepare.sh (filter, skip, detect stacks, build
-# prompt, delete `hide:` paths) -> claude-code-action (inline comments + structured output) ->
+# and prompts at `bot_ref` -> build sentryscan at a pinned commit (best effort)
+# -> prepare.sh (filter, skip, detect stacks, delete `hide:` paths, run
+# sentryscan, build prompt) -> claude-code-action (inline comments + structured output) ->
 # post-summary.sh (one summary comment, updated in place) -> cost to the job summary.
 name: review-bot
 
@@ -104,6 +105,34 @@ jobs:
           done
           echo "BOT_DIR=$dest" >>"$GITHUB_ENV"
 
+      # sentryscan (deterministic security rules) is built here from a pinned
+      # commit, outside the workspace; prepare.sh runs it over the checkout
+      # after `hide:` paths are deleted and puts its findings in the prompt.
+      # Best effort: if this step fails or times out, the review runs without it.
+      - name: Build sentryscan (pinned)
+        id: sentryscan
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          SENTRYSCAN_REPO: Victor-Nyangi/sentryscan
+          SENTRYSCAN_SHA: b8bd228f60a5b0f47182a77d8eae16a9617de235
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/sentryscan"
+          rm -rf "$dest" && mkdir -p "$dest"
+          # Only what the build needs: no tests, docs or workflows on the runner.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://codeload.github.com/${SENTRYSCAN_REPO}/tar.gz/${SENTRYSCAN_SHA}" |
+            tar -xz --strip-components=1 -C "$dest" --wildcards --no-wildcards-match-slash \
+              '*/package.json' '*/package-lock.json' '*/build.mjs' '*/sgconfig.yml' '*/tsconfig.json' \
+              '*/src' '*/rules' '*/utils'
+          cd "$dest"
+          npm ci --include=dev --no-audit --no-fund
+          npm run build
+          node dist/cli.js --version
+          echo "SENTRYSCAN_CLI=$dest/dist/cli.js" >>"$GITHUB_ENV"
+          echo "SENTRYSCAN_REF=${SENTRYSCAN_SHA:0:7}" >>"$GITHUB_ENV"
+
       - name: Prepare review
         id: prep
         env:
@@ -113,6 +142,8 @@ jobs:
           MAX_CHANGED_LINES: ${{ inputs.max_changed_lines }}
           MAX_INLINE: ${{ inputs.max_inline }}
           WORKSPACE: ${{ github.workspace }}
+          SENTRYSCAN_BUILD: ${{ steps.sentryscan.outcome }}
+          SENTRYSCAN_TIMEOUT: 120
         run: bash "$BOT_DIR/scripts/prepare.sh"
 
       - name: Claude review
