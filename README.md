@@ -11,11 +11,15 @@ On every push to a non-draft PR it:
    otherwise generic), monorepo-aware, and builds a prompt from a base reviewer rubric, the
    matching stack checklists, the repo's own `.github/review-bot.yml`, and its
    `CLAUDE.md` / `AGENTS.md` / README;
-3. runs [`anthropics/claude-code-action`](https://github.com/anthropics/claude-code-action),
+3. runs [sentryscan](https://github.com/Victor-Nyangi/sentryscan) (deterministic security rules:
+   JS/TS framework patterns, Supabase RLS in SQL migrations, committed credentials) over the
+   whole checked-out tree and adds its findings to the prompt as leads for Claude to verify,
+   explain and fix, not to repeat (see [sentryscan findings](#sentryscan-findings));
+4. runs [`anthropics/claude-code-action`](https://github.com/anthropics/claude-code-action),
    which posts **at most 5 inline comments** on changed lines and returns a structured verdict;
-4. creates or updates **one summary comment** on the PR (verdict, findings table, reviewed
+5. creates or updates **one summary comment** on the PR (verdict, findings table, reviewed
    commit), so a later push edits it instead of adding another;
-5. writes the cost and turn count to the job summary.
+6. writes the cost and turn count to the job summary.
 
 A run that produces no usable review fails visibly with a note on the PR; it never passes
 silently.
@@ -78,13 +82,33 @@ also checks the repo root:
 | `node-express` | `express` in `package.json` |
 | `generic` | nothing above matched |
 
+## sentryscan findings
+
+The workflow builds sentryscan from a pinned commit (`SENTRYSCAN_SHA` in `review.yml`; only its
+source, rules and lockfile are extracted, outside the workspace). `prepare.sh` runs it after
+`hide:` paths are deleted, so it never sees them, and writes a "Deterministic findings" section:
+
+- findings in files the PR changes, most severe first, up to 20, with rule, severity,
+  `file:line` and the rule's one-line message;
+- findings elsewhere as `rule` at `file:line`, up to 10; findings in unchanged documentation or
+  ignored files are only counted;
+- **credential findings carry rule, severity, file and line only.** The report's snippets and
+  notes are never copied into the prompt, whatever the scanner put in them, and the raw report
+  is deleted after reading.
+
+Soft failure: if the build fails, the scan exits non-zero, takes longer than 120 s or writes an
+unreadable report, the prompt gets a one-line note, the job summary says so, and the review runs
+as before. sentryscan never fails the job. On non-JS stacks only its credential checks (config and
+env files, not PHP or Python source) and SQL checks apply, and the prompt says that.
+
 ## Cost
 
 Default model is Sonnet 5.5. Expect roughly **$0.45–0.95 per review** on a 300–800-line diff,
 so about $1–3 per PR across 2–4 pushes. Docs-only and lockfile-only PRs cost nothing (Claude
 is never started). Every run writes its cost (`total_cost_usd`), turns and duration to the job
 summary, so the Console spend limit can be tuned on real numbers. Start the Console workspace
-at a $20/month limit.
+at a $20/month limit. sentryscan adds no API cost; its build and scan add roughly a minute of
+runner time, and its section adds at most a few thousand characters to the prompt.
 
 ## Design notes
 
@@ -126,7 +150,9 @@ at a $20/month limit.
 ## Developing
 
 ```bash
-bash tests/run.sh    # offline tests with a stubbed gh (needs jq, python3, git)
+bash tests/run.sh    # offline tests with a stubbed gh and sentryscan (needs jq, python3, git)
+# also run the cases that need the real scanner, built from the pinned commit:
+REVIEW_BOT_TEST_SENTRYSCAN=/path/to/sentryscan/dist/cli.js bash tests/run.sh
 ```
 
 CI runs actionlint, shellcheck and `tests/run.sh` (`lint.yml`).

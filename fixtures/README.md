@@ -28,6 +28,12 @@ The review runs on a checkout of this repo, so the answer keys must not be reada
 - Claude's tools exclude `git`, so hidden files cannot be read back from the object store.
 - The review workflow extracts only `scripts/{prepare,post-summary,job-summary}.sh`,
   `prompts/` and `schema/` of the bot onto the runner.
+- sentryscan runs inside `prepare.sh` after the hidden paths are deleted, so it never reads an
+  `EXPECTED.md`. Its findings reach the prompt only as rule, file and line (plus the rule's own
+  message for non-credential rules), and findings in unchanged documentation files are counted,
+  never named, so an answer-key path cannot appear in the prompt even if one were scanned.
+  `prepare.sh` must not name the file itself (the leak test greps every visible file), and
+  `tests/run.sh` checks both paths: hidden before the scan, and unnamed when present.
 - Everything that stays visible (root README, CHANGELOG, workflows, prompts, the branch's
   commit message, the PR title and body) describes `sandbox/` neutrally. Keep it that way:
   the PR title, body and commits are readable through `gh pr view`.
