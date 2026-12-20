@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # tests/run.sh: offline tests for prepare.sh, post-summary.sh, job-summary.sh and
 # make-selftest-branch.sh. Needs bash, jq, python3 (+PyYAML), git. No network,
-# no API key: `gh` is replaced by tests/stubs/gh.
+# no API key: `gh` is replaced by tests/stubs/gh, sentryscan by tests/stubs/sentryscan.
 #
 #   bash tests/run.sh                 # temp dir, removed afterwards
 #   REVIEW_BOT_TEST_TMP=/some/dir bash tests/run.sh   # keep artifacts there
+#   REVIEW_BOT_TEST_SENTRYSCAN=/path/to/sentryscan/dist/cli.js bash tests/run.sh
+#                                     # also run the cases that need the real scanner
 # shellcheck disable=SC2016  # backticks and $ in expected strings are literal
 set -uo pipefail
 
@@ -20,6 +22,8 @@ fi
 mkdir -p "$TMP/bin"
 cp "$ROOT/tests/stubs/gh" "$TMP/bin/gh"
 chmod +x "$TMP/bin/gh"
+cp "$ROOT/tests/stubs/sentryscan" "$TMP/bin/sentryscan-stub"
+chmod +x "$TMP/bin/sentryscan-stub"
 export PATH="$TMP/bin:$PATH"
 
 PASS=0
@@ -83,6 +87,8 @@ copy_fixture() {
 run_prepare() { # extra env assignments...
   env REPO=o/r PR_NUMBER=7 GITHUB_OUTPUT="$CDIR/out" WORKSPACE="$CDIR/ws" BOT_DIR="$ROOT" \
     RUNNER_TEMP="$CDIR/runner" GH_STUB_DIR="$CDIR/stub" GH_STUB_LOG="$CDIR/gh.log" \
+    GITHUB_STEP_SUMMARY="$CDIR/summary.md" SENTRYSCAN_CLI= SENTRYSCAN_REF= SENTRYSCAN_BUILD= \
+    SENTRYSCAN_STUB_LOG="$CDIR/sentryscan.log" \
     "$@" bash "$ROOT/scripts/prepare.sh" >"$CDIR/prepare.log" 2>&1
   STATUS=$?
 }
@@ -462,6 +468,199 @@ leaks=$(grep -rliE 'planted|deliberate|EXPECTED' "$CDIR/ws" || true)
 assert_eq "no visible file mentions planted/deliberate/EXPECTED" "$leaks" ""
 prompt_to_file
 assert_eq "prompt has no answer-key words" "$(grep -ciE 'planted|deliberate|EXPECTED' "$CDIR/prompt.md")" 0
+
+# ------------------------------------------------- prepare.sh: sentryscan ---
+
+SS=(SENTRYSCAN_CLI="$TMP/bin/sentryscan-stub" SENTRYSCAN_REF=b8bd228 SENTRYSCAN_BUILD=success)
+# Built at run time so no credential-shaped literal sits in this file.
+FAKE_KEY="AKIA$(printf 'Q%.0s' 1 2 3 4)TESTONLY0000"
+section_to_file() { sed -n '/^# Deterministic findings (sentryscan)/,/^---$/p' "$CDIR/prompt.md" >"$CDIR/section.md"; }
+line_of() { grep -nF -- "$2" "$1" | head -n1 | cut -d: -f1; }
+fake_key_nowhere() { # the fake credential is in no output, prompt, summary or log
+  local hits
+  hits=$(grep -rlF -- "$FAKE_KEY" "$CDIR/out" "$CDIR/prompt.md" "$CDIR/summary.md" "$CDIR/prepare.log" "$CDIR/runner" 2>/dev/null || true)
+  assert_eq "$1" "$hits" ""
+}
+
+new_case sentryscan-findings
+mkdir -p "$CDIR/ws/app"
+printf 'export const k = "%s"\n' "$FAKE_KEY" >"$CDIR/ws/app/config.ts"
+files_list app/page.tsx:40:0 app/config.ts:3:0 README.md:2:0
+# A report whose credential findings carry the value in message, snippet and
+# note: the worst case, should the scanner's own redaction ever regress.
+jq -n --arg k "$FAKE_KEY" '{version: "0.1.0", framework: ["Next.js"], scanned: 9, findings: [
+  {ruleId: "next-dangerous-inner-html", severity: "medium", engine: "ast", file: "app/page.tsx", startLine: 19,
+   message: "dangerouslySetInnerHTML receives a value that is not passed through a sanitizer.",
+   snippet: "SNIPPET_MARKER_1", note: "NOTE_MARKER"},
+  {ruleId: "secret-aws-access-key", severity: "critical", engine: "secret", file: "./app/config.ts", startLine: 1,
+   message: ("AWS access key ID " + $k), snippet: ("export const k = " + $k), note: $k},
+  {ruleId: "next-server-action-missing-auth", severity: "high", engine: "ast", file: "app/page.tsx", startLine: 5,
+   message: "Server action `save` reads or writes data with no authorization check.\nAny visitor can invoke it.",
+   snippet: "SNIPPET_MARKER_2"},
+  {ruleId: "secret-github-token", severity: "critical", file: "README.md", startLine: 3, message: $k},
+  {ruleId: "supabase-table-without-rls", severity: "critical", engine: "sql", file: "supabase/migrations/001_init.sql",
+   startLine: 4, message: "Table public.notes is created without row level security."},
+  {ruleId: "secret-aws-access-key", severity: "critical", engine: "secret", file: "fixtures/buggy/ts/EXPECTED.md",
+   startLine: 7, message: $k},
+  {ruleId: "env-file-committed", severity: "low", engine: "secret", file: "docs/setup.md", startLine: 1, message: "x"}
+]}' >"$CDIR/report.json"
+run_prepare "${SS[@]}" SENTRYSCAN_STUB_REPORT="$CDIR/report.json"
+assert_eq "exit 0" "$STATUS" 0
+assert_eq "sentryscan_status = ok" "$(outv sentryscan_status)" ok
+assert_eq "sentryscan_findings = 7" "$(outv sentryscan_findings)" 7
+assert_contains "scanned the whole tree as JSON, never gating" "$CDIR/sentryscan.log" "args: . --format json --fail-on none --output"
+prompt_to_file
+section_to_file
+assert_contains "section labelled with the pinned ref" "$CDIR/section.md" 'sentryscan (pinned at `b8bd228`)'
+assert_contains "verify-not-repeat instruction" "$CDIR/section.md" "These are leads to verify, not findings to repeat"
+assert_contains "secret: rule, file, line only" "$CDIR/section.md" \
+  '- **critical** `secret-aws-access-key` at `app/config.ts:1`: committed credential (value withheld).'
+assert_contains "secret without engine field still withheld" "$CDIR/section.md" \
+  '- **critical** `secret-github-token` at `README.md:3`: committed credential (value withheld).'
+assert_contains "code finding with one-line message" "$CDIR/section.md" \
+  "- **high** \`next-server-action-missing-auth\` at \`app/page.tsx:5\`: Server action 'save' reads or writes data with no authorization check. Any visitor can invoke it."
+assert_contains "unchanged code file named under Elsewhere" "$CDIR/section.md" \
+  '- `supabase-table-without-rls` at `supabase/migrations/001_init.sql:4` (critical)'
+assert_contains "unchanged docs counted, not named" "$CDIR/section.md" "- 2 in documentation or ignored files, not listed."
+assert_not_contains "unchanged doc file not named" "$CDIR/section.md" "docs/setup.md"
+assert_eq "no answer-key file name anywhere in the prompt" "$(grep -ciE 'planted|deliberate|EXPECTED' "$CDIR/prompt.md")" 0
+fake_key_nowhere "fake credential in no output, prompt, summary, log or runner file"
+assert_not_contains "snippets never copied" "$CDIR/prompt.md" "SNIPPET_MARKER"
+assert_not_contains "notes never copied" "$CDIR/prompt.md" "NOTE_MARKER"
+c=$(line_of "$CDIR/section.md" '**critical** `secret-aws'); h=$(line_of "$CDIR/section.md" '**high**'); m=$(line_of "$CDIR/section.md" '**medium**')
+assert_eq "sorted by severity" "$((c < h && h < m))" 1
+assert_eq "section sits before the work instructions" \
+  "$(($(line_of "$CDIR/prompt.md" '# Deterministic findings') < $(line_of "$CDIR/prompt.md" '# How to work and what to return')))" 1
+assert_contains "job summary line" "$CDIR/summary.md" "**sentryscan**: 7 finding(s), 4 in changed files"
+assert_eq "raw report removed from the runner" "$([[ -e $CDIR/runner/review-bot/sentryscan.json ]] && echo present || echo gone)" gone
+
+new_case sentryscan-capped
+files_list app/big.ts:200:0
+jq -n '{findings: (
+  ([range(30)] | map({ruleId: "cors-wildcard-origin", severity: (["low", "medium", "high"][. % 3]),
+                       engine: "ast", file: "app/big.ts", startLine: (. + 1), message: "m"}))
+  + ([range(14)] | map({ruleId: "insecure-random-token", severity: "high", engine: "ast",
+                         file: "lib/x.ts", startLine: (. + 1), message: "m"})))}' >"$CDIR/report.json"
+run_prepare "${SS[@]}" SENTRYSCAN_STUB_REPORT="$CDIR/report.json"
+prompt_to_file
+section_to_file
+assert_eq "20 changed-file findings listed" "$(grep -c '^- \*\*' "$CDIR/section.md")" 20
+assert_contains "rest of changed counted" "$CDIR/section.md" "- ...and 10 more of lower or equal severity, not listed."
+assert_eq "highest severity first" "$(grep -m1 '^- \*\*' "$CDIR/section.md" | grep -c '\*\*high\*\*')" 1
+assert_eq "10 elsewhere findings listed" "$(grep -c '^- `insecure-random-token`' "$CDIR/section.md")" 10
+assert_contains "rest of elsewhere counted" "$CDIR/section.md" "- ...and 4 more in code files."
+size=$(wc -c <"$CDIR/section.md")
+if ((size < 6000)); then ok "section stays small ($size bytes)"; else ko "section stays small" "$size bytes"; fi
+
+new_case sentryscan-no-findings
+files_list cmd/main.go:5:0
+echo '{"findings": [], "framework": [], "scanned": 3}' >"$CDIR/report.json"
+run_prepare "${SS[@]}" SENTRYSCAN_STUB_REPORT="$CDIR/report.json"
+assert_eq "status ok" "$(outv sentryscan_status)" ok
+assert_eq "0 findings" "$(outv sentryscan_findings)" 0
+prompt_to_file
+assert_contains "says it found nothing" "$CDIR/prompt.md" "this is not evidence that the change is safe"
+assert_contains "unsupported stack noted" "$CDIR/prompt.md" "For the stacks in this PR (generic) only its credential checks on config files and its SQL checks apply."
+assert_not_contains "no findings lists" "$CDIR/prompt.md" "## In files this PR changes"
+
+for mode in fail hang garbage; do
+  new_case "sentryscan-soft-failure-$mode"
+  files_list app/a.ts:5:0
+  start=$SECONDS
+  run_prepare "${SS[@]}" SENTRYSCAN_STUB_MODE=$mode SENTRYSCAN_TIMEOUT=1
+  assert_eq "exit 0" "$STATUS" 0
+  assert_eq "still reviewed" "$(outv skip)" false
+  prompt_to_file
+  assert_contains "one-line note in the prompt" "$CDIR/prompt.md" "Review without it; do not mention this in your output."
+  assert_contains "warning in the log" "$CDIR/prepare.log" "::warning title=review-bot::sentryscan"
+  assert_contains "rest of the prompt intact" "$CDIR/prompt.md" "# How to work and what to return"
+  case $mode in
+    fail)
+      assert_eq "status failed" "$(outv sentryscan_status)" failed
+      assert_contains "exit code noted" "$CDIR/prompt.md" "_sentryscan failed (exit 2)."
+      assert_contains "job summary note" "$CDIR/summary.md" "**sentryscan**: failed; the review ran without it."
+      ;;
+    hang)
+      assert_eq "status timeout" "$(outv sentryscan_status)" timeout
+      assert_contains "timeout noted" "$CDIR/prompt.md" "_sentryscan did not finish within 1s."
+      if ((SECONDS - start < 15)); then ok "timeout enforced"; else ko "timeout enforced" "took $((SECONDS - start))s"; fi
+      ;;
+    garbage)
+      assert_eq "status failed" "$(outv sentryscan_status)" failed
+      assert_contains "bad report noted" "$CDIR/prompt.md" "_sentryscan produced no readable report."
+      ;;
+  esac
+done
+
+new_case sentryscan-build-failed
+files_list app/a.ts:5:0
+run_prepare SENTRYSCAN_BUILD=failure
+assert_eq "exit 0" "$STATUS" 0
+assert_eq "status unavailable" "$(outv sentryscan_status)" unavailable
+prompt_to_file
+assert_contains "build failure noted" "$CDIR/prompt.md" "_sentryscan did not run: its build step ended with 'failure'."
+assert_contains "warning in the log" "$CDIR/prepare.log" "::warning title=review-bot::sentryscan"
+
+new_case sentryscan-absent-locally
+files_list app/a.ts:5:0
+run_prepare
+assert_eq "status unavailable" "$(outv sentryscan_status)" unavailable
+prompt_to_file
+assert_contains "noted in the prompt" "$CDIR/prompt.md" "_sentryscan did not run: it is not installed on this runner."
+assert_eq "no warning when no build was attempted" "$(grep -c '::warning' "$CDIR/prepare.log")" 0
+
+new_case sentryscan-runs-after-hide
+mkdir -p "$CDIR/ws/.github" "$CDIR/ws/fixtures/buggy/ts/server" "$CDIR/ws/app"
+printf 'hide:\n  - fixtures/\n' >"$CDIR/ws/.github/review-bot.yml"
+echo "answer key" >"$CDIR/ws/fixtures/buggy/ts/EXPECTED.md"
+echo "x" >"$CDIR/ws/fixtures/buggy/ts/server/app.ts"
+echo "x" >"$CDIR/ws/app/a.ts"
+files_list app/a.ts:1:0
+echo '{"findings": []}' >"$CDIR/report.json"
+run_prepare "${SS[@]}" SENTRYSCAN_STUB_REPORT="$CDIR/report.json"
+assert_contains "scanner saw the reviewed tree" "$CDIR/sentryscan.log" "saw: app/a.ts"
+assert_eq "scanner never saw hidden paths" "$(grep -c '^saw: fixtures/' "$CDIR/sentryscan.log")" 0
+
+new_case sentryscan-not-run-on-skip
+files_list README.md:3:0
+run_prepare "${SS[@]}" SENTRYSCAN_STUB_REPORT=/nonexistent
+assert_eq "skipped" "$(outv skip)" true
+assert_eq "scanner not started" "$([[ -s $CDIR/sentryscan.log ]] && echo ran || echo idle)" idle
+
+# Cases that need the real scanner (REVIEW_BOT_TEST_SENTRYSCAN=.../dist/cli.js).
+if [[ -n "${REVIEW_BOT_TEST_SENTRYSCAN:-}" && -f "${REVIEW_BOT_TEST_SENTRYSCAN}" ]]; then
+  REAL=(SENTRYSCAN_CLI="$REVIEW_BOT_TEST_SENTRYSCAN" SENTRYSCAN_REF=b8bd228 SENTRYSCAN_BUILD=success)
+
+  new_case real-sentryscan-secret-redaction
+  mkdir -p "$CDIR/ws/app"
+  printf 'export const awsKey = "%s"\n' "$FAKE_KEY" >"$CDIR/ws/app/config.ts"
+  files_list app/config.ts:1:0
+  run_prepare "${REAL[@]}"
+  assert_eq "status ok" "$(outv sentryscan_status)" ok
+  prompt_to_file
+  assert_contains "credential reported by rule, file and line" "$CDIR/prompt.md" \
+    '`secret-aws-access-key` at `app/config.ts:1`: committed credential (value withheld).'
+  fake_key_nowhere "fake credential in no output, prompt, summary, log or runner file"
+
+  new_case real-sentryscan-ts-fixture
+  copy_fixture ts sandbox/ts
+  files_from_ws
+  # The fixture's key file, unhidden and carrying a credential so the scanner reports it.
+  mkdir -p "$CDIR/ws/fixtures/buggy/ts"
+  { cat "$ROOT/fixtures/buggy/ts/EXPECTED.md"; printf '\nkey: %s\n' "$FAKE_KEY"; } >"$CDIR/ws/fixtures/buggy/ts/EXPECTED.md"
+  run_prepare "${REAL[@]}"
+  assert_eq "status ok" "$(outv sentryscan_status)" ok
+  prompt_to_file
+  assert_contains "fixture finding listed" "$CDIR/prompt.md" \
+    '`next-dangerous-inner-html` at `sandbox/ts/client/src/components/PatientNotes.tsx:19`'
+  assert_contains "key-file finding only counted" "$CDIR/prompt.md" "- 1 in documentation or ignored files, not listed."
+  assert_eq "no answer-key words in the prompt" "$(grep -ciE 'planted|deliberate|EXPECTED' "$CDIR/prompt.md")" 0
+  fake_key_nowhere "fake credential nowhere"
+  cp "$CDIR/prompt.md" "$TMP/real-ts-prompt.md"
+else
+  echo
+  echo "== real-sentryscan-*: skipped (set REVIEW_BOT_TEST_SENTRYSCAN to a built dist/cli.js)"
+fi
 
 # -------------------------------------------------------- post-summary.sh ---
 

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Stub sentryscan CLI for tests/run.sh. Behaviour by SENTRYSCAN_STUB_MODE:
+#   report   copy $SENTRYSCAN_STUB_REPORT to the --output file (default)
+#   fail     print an error and exit 2, as the CLI does when it cannot scan
+#   hang     sleep far longer than the test's SENTRYSCAN_TIMEOUT
+#   garbage  write a file that is not a sentryscan report
+# Appends its arguments and every file it could see from its working
+# directory to $SENTRYSCAN_STUB_LOG.
+set -euo pipefail
+log=${SENTRYSCAN_STUB_LOG:-/dev/null}
+printf 'args: %s\n' "$*" >>"$log"
+find . -type f ! -path './.git/*' | sed 's|^\./||' | sort | sed 's/^/saw: /' >>"$log"
+
+out=""
+while (($#)); do
+  case "$1" in
+    --output | -o) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+case "${SENTRYSCAN_STUB_MODE:-report}" in
+  report) cp "${SENTRYSCAN_STUB_REPORT:?}" "${out:?--output missing}" ;;
+  fail) echo "error: could not run ast-grep" >&2; exit 2 ;;
+  hang) exec sleep 60 ;;
+  garbage) echo 'not json at all' >"${out:?--output missing}" ;;
+  *) echo "stub sentryscan: unknown mode" >&2; exit 3 ;;
+esac
